@@ -220,76 +220,87 @@ function formatNumber(value: number, digits = 1) {
 function monthlyRateFromRealAnnual(realAnnualPct: number) {
   return Math.pow(1 + realAnnualPct / 100, 1 / 12) - 1;
 }
-type Lump = { id: number; month: number; amount: number };
+
+type Lump = { id: number; month: number; amount: number }; // month: meses a partir de agora (0=agora, 1=próximo mês)
 
 /* ===========================
-   PROJEÇÕES
+   FASES (carreira)
 =========================== */
-function projectToRetirement({
-  currentWealth,
-  monthlySaving,
-  months,
-  monthlyRealReturn,
-  lumpSums,
-}: {
-  currentWealth: number;
+type Phase = {
+  id: string;
+  name: string;
+  fromAge: number; // inclusive
+  toAge: number;   // inclusive
   monthlySaving: number;
-  months: number;
-  monthlyRealReturn: number;
-  lumpSums: Lump[];
+  realReturnAnnual: number;
+  targetEndWealth?: number;
+};
+
+type Retirement = {
+  fromAge: number;        // idade que inicia a aposentadoria
+  monthlySpend: number;   // gasto mensal (real)
+  swrPct: number;         // meta do número mágico
+  realReturnAnnual: number; // retorno real durante a aposentadoria
+};
+
+function getPhaseForAge(phases: Phase[], age: number) {
+  return phases.find((p) => age >= p.fromAge && age <= p.toAge) || null;
+}
+
+function simulateCareerTo100({
+  startAge,
+  startWealth,
+  phases,
+  retirement,
+  lumps,
+}: {
+  startAge: number;
+  startWealth: number;
+  phases: Phase[];
+  retirement: Retirement;
+  lumps: Lump[];
 }) {
-  const rows: { m: number; wealth: number }[] = [];
-  let W = currentWealth;
-  const byMonth = new Map<number, number>();
-  for (const ls of lumpSums) {
-    const m = Math.max(0, Math.min(months, Math.floor(ls.month)));
-    byMonth.set(m, (byMonth.get(m) || 0) + (Number(ls.amount) || 0));
+  const monthsTo100 = Math.max(0, Math.round((100 - startAge) * 12));
+  const lumpMap = new Map<number, number>();
+  for (const ls of lumps) {
+    const m = Math.max(0, Math.min(monthsTo100, Math.floor(ls.month)));
+    lumpMap.set(m, (lumpMap.get(m) || 0) + (Number(ls.amount) || 0));
   }
-  for (let t = 0; t <= months; t++) {
-    rows.push({ m: t, wealth: W });
-    const oneOff = byMonth.get(t + 1) || 0;
-    W = W * (1 + monthlyRealReturn) + monthlySaving + oneOff;
+
+  const rows: { m: number; age: number; wealth: number; phaseId: string }[] = [];
+  let W = startWealth;
+
+  for (let m = 0; m <= monthsTo100; m++) {
+    const age = startAge + m / 12;
+    const inRetirement = age >= retirement.fromAge;
+
+    const phase = getPhaseForAge(phases, age);
+    const phaseId = inRetirement ? "retirement" : (phase?.id || "none");
+
+    rows.push({ m, age, wealth: Math.max(0, W), phaseId });
+
+    const oneOff = lumpMap.get(m + 1) || 0;
+
+    if (!inRetirement) {
+      const r = monthlyRateFromRealAnnual(phase?.realReturnAnnual ?? 0);
+      const save = phase?.monthlySaving ?? 0;
+      W = W * (1 + r) + save + oneOff;
+    } else {
+      const r = monthlyRateFromRealAnnual(retirement.realReturnAnnual);
+      W = W * (1 + r) - retirement.monthlySpend + oneOff;
+    }
   }
+
   return rows;
 }
 
-function projectFullTo100({
-  age,
-  currentWealth,
-  monthsToRetire,
-  monthlySaving,
-  monthlyAccumReturn,
-  monthlyRetireReturn,
-  monthlySpend,
-  lumpSums,
-}: {
-  age: number;
-  currentWealth: number;
-  monthsToRetire: number;
-  monthlySaving: number;
-  monthlyAccumReturn: number;
-  monthlyRetireReturn: number;
-  monthlySpend: number;
-  lumpSums: Lump[];
-}) {
-  const monthsTo100 = Math.max(0, (100 - age) * 12);
-  const rows: { m: number; wealth: number }[] = [];
-  let W = currentWealth;
-  const byMonth = new Map<number, number>();
-  for (const ls of lumpSums) {
-    const m = Math.max(0, Math.min(monthsToRetire, Math.floor(ls.month)));
-    byMonth.set(m, (byMonth.get(m) || 0) + (Number(ls.amount) || 0));
-  }
-  for (let t = 0; t <= monthsTo100; t++) {
-    rows.push({ m: t, wealth: Math.max(0, W) });
-    if (t < monthsToRetire) {
-      const oneOff = byMonth.get(t + 1) || 0;
-      W = W * (1 + monthlyAccumReturn) + monthlySaving + oneOff;
-    } else {
-      W = W * (1 + monthlyRetireReturn) - monthlySpend;
-    }
-  }
-  return rows;
+function yearsOfRunway({ startingWealth, annualSpend, realReturnAnnual }: { startingWealth: number; annualSpend: number; realReturnAnnual: number }) {
+  const r = realReturnAnnual / 100;
+  if (annualSpend <= 0) return Infinity;
+  if (r === 0) return startingWealth / annualSpend;
+  const ratio = 1 - (startingWealth * r) / annualSpend;
+  if (ratio <= 0) return Infinity;
+  return -Math.log(ratio) / Math.log(1 + r);
 }
 
 /* ===========================
@@ -303,140 +314,100 @@ export default function App() {
     ["--brand-gray" as any]: "#a6a797",
   };
 
-  const [showAdvanced, setShowAdvanced] = useState<boolean>(() => (typeof window !== "undefined" ? window.matchMedia("(min-width: 1024px)").matches : false));
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia("(min-width: 1024px)").matches : false
+  );
+
+  // “ponto de partida”
   const [age, setAge] = useState(24);
-  const [retireAge, setRetireAge] = useState(34);
   const [currentWealth, setCurrentWealth] = useState(3_000_000);
-  const [monthlySaving, setMonthlySaving] = useState(120_000);
-  const [monthlySpend, setMonthlySpend] = useState(100_000);
-  const [swrPct, setSwrPct] = useState(3.5);
-  const [accumRealReturn, setAccumRealReturn] = useState(5);
-  const [retireRealReturn, setRetireRealReturn] = useState(3.5);
 
+  // fases fixas (você pode mudar os ranges depois; aqui já vem no padrão que você descreveu)
+  const [phases, setPhases] = useState<Phase[]>([
+    { id: "early", name: "Fase inicial", fromAge: 18, toAge: 23, monthlySaving: 15_000, realReturnAnnual: 5, targetEndWealth: 300_000 },
+    { id: "mid", name: "Fase do meio", fromAge: 24, toAge: 30, monthlySaving: 60_000, realReturnAnnual: 5, targetEndWealth: 2_000_000 },
+    { id: "pre", name: "Se preparando", fromAge: 31, toAge: 34, monthlySaving: 120_000, realReturnAnnual: 5, targetEndWealth: 6_000_000 },
+  ]);
+
+  const [retirement, setRetirement] = useState<Retirement>({
+    fromAge: 35,
+    monthlySpend: 100_000,
+    swrPct: 3.5,
+    realReturnAnnual: 3.5,
+  });
+
+  // mantém teu comportamento: quando NÃO avançado, retorno na aposentadoria = SWR
   useEffect(() => {
-    if (!showAdvanced) setRetireRealReturn(swrPct);
-  }, [showAdvanced, swrPct]);
+    if (!showAdvanced) setRetirement((r) => ({ ...r, realReturnAnnual: r.swrPct }));
+  }, [showAdvanced, retirement.swrPct]);
 
+  // aportes pontuais: agora são “mês a partir de agora”
   const [lumpSums, setLumpSums] = useState<Lump[]>([]);
 
-  const monthsToRetire = Math.max(0, (retireAge - age) * 12);
-  const monthsTo100 = Math.max(0, (100 - age) * 12);
-  const monthlyAccum = monthlyRateFromRealAnnual(accumRealReturn);
-  const monthlyRetire = monthlyRateFromRealAnnual(retireRealReturn);
+  const addLump = () => setLumpSums((arr) => [...arr, { id: (arr[arr.length - 1]?.id || 0) + 1, month: 1, amount: 100_000 }]);
+  const updateLump = (id: number, field: "month" | "amount", value: number) => setLumpSums((arr) => arr.map((ls) => (ls.id === id ? { ...ls, [field]: value } : ls)));
+  const removeLump = (id: number) => setLumpSums((arr) => arr.filter((ls) => ls.id !== id));
 
-  const accumulation = useMemo(
-    () =>
-      projectToRetirement({
-        currentWealth,
-        monthlySaving,
-        months: monthsToRetire,
-        monthlyRealReturn: monthlyAccum,
-        lumpSums,
-      }),
-    [currentWealth, monthlySaving, monthsToRetire, monthlyAccum, lumpSums]
-  );
-  const wealthAtRetire = accumulation[accumulation.length - 1]?.wealth ?? currentWealth;
+  const updatePhase = (id: string, patch: Partial<Phase>) => {
+    setPhases((arr) => arr.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+  };
+
+  const monthsTo100 = Math.max(0, Math.round((100 - age) * 12));
+  const monthlyRetire = monthlyRateFromRealAnnual(retirement.realReturnAnnual);
 
   const fullProjection = useMemo(
     () =>
-      projectFullTo100({
-        age,
-        currentWealth,
-        monthsToRetire,
-        monthlySaving,
-        monthlyAccumReturn: monthlyAccum,
-        monthlyRetireReturn: monthlyRetire,
-        monthlySpend,
-        lumpSums,
+      simulateCareerTo100({
+        startAge: age,
+        startWealth: currentWealth,
+        phases,
+        retirement,
+        lumps: lumpSums,
       }),
-    [age, currentWealth, monthsToRetire, monthlySaving, monthlyAccum, monthlyRetire, monthlySpend, lumpSums]
+    [age, currentWealth, phases, retirement, lumpSums]
   );
 
-  const targetWealth = (monthlySpend * 12) / Math.max(swrPct / 100, 1e-9);
+  const wealthAtRetire = useMemo(() => {
+    const idx = Math.round((retirement.fromAge - age) * 12);
+    const safe = Math.max(0, Math.min(fullProjection.length - 1, idx));
+    return fullProjection[safe]?.wealth ?? currentWealth;
+  }, [fullProjection, retirement.fromAge, age, currentWealth]);
+
+  const targetWealth = (retirement.monthlySpend * 12) / Math.max(retirement.swrPct / 100, 1e-9);
   const gap = targetWealth - wealthAtRetire;
   const progressPct = Math.max(0, Math.min(100, (100 * wealthAtRetire) / Math.max(targetWealth, 1)));
-  const diff = wealthAtRetire - targetWealth;
   const sustainableMonthlySWR = wealthAtRetire * monthlyRetire;
-  const hasPerpetuity = sustainableMonthlySWR >= monthlySpend;
-  // SWR necessário (implied) dado o patrimônio projetado e gasto
-  const impliedSWRPct = wealthAtRetire > 0 ? (monthlySpend * 12 / wealthAtRetire) * 100 : null;
+  const hasPerpetuity = sustainableMonthlySWR >= retirement.monthlySpend;
+  const impliedSWRPct = wealthAtRetire > 0 ? (retirement.monthlySpend * 12 / wealthAtRetire) * 100 : null;
 
-  // === Required annual accumulation return to reach targetWealth by retirement ===
-  function wealthAtRetireWithMonthlyAccum(monthlyRate){
-    const arr = projectToRetirement({
-      currentWealth,
-      monthlySaving,
-      months: monthsToRetire,
-      monthlyRealReturn: monthlyRate,
-      lumpSums,
-    });
-    return arr[arr.length - 1]?.wealth ?? currentWealth;
-  }
-  function solveRequiredMonthlyAccum(target){
-    if (monthsToRetire <= 0) return null;
-    const toMonthly = (annual)=> Math.pow(1 + annual, 1/12) - 1;
-    let loA = -0.5, hiA = 0.5;
-    let lo = toMonthly(loA), hi = toMonthly(hiA);
-    let fLo = wealthAtRetireWithMonthlyAccum(lo) - target;
-    let fHi = wealthAtRetireWithMonthlyAccum(hi) - target;
-    if (wealthAtRetire >= target) return 0;
-    for (let i=0;i<10 && fLo*fHi>0;i++){
-      loA -= 0.25; hiA += 0.25;
-      lo = toMonthly(loA); hi = toMonthly(hiA);
-      fLo = wealthAtRetireWithMonthlyAccum(lo) - target;
-      fHi = wealthAtRetireWithMonthlyAccum(hi) - target;
-      if (hiA > 3) break;
-    }
-    if (fLo*fHi>0) return null;
-    for (let it=0; it<40; it++){
-      const midA = (loA + hiA)/2;
-      const mid = toMonthly(midA);
-      const fMid = wealthAtRetireWithMonthlyAccum(mid) - target;
-      if (Math.abs(fMid) < 1) return midA;
-      if (fLo * fMid <= 0){
-        hiA = midA; fHi = fMid;
-      } else {
-        loA = midA; fLo = fMid;
+  const runwayY = yearsOfRunway({
+    startingWealth: wealthAtRetire,
+    annualSpend: retirement.monthlySpend * 12,
+    realReturnAnnual: retirement.realReturnAnnual,
+  });
+  const endAge = isFinite(runwayY) ? retirement.fromAge + runwayY : Infinity;
+
+  // metas por fase (só resumo: patrimônio ao final da fase vs objetivo)
+  const phaseSummaries = useMemo(() => {
+    const byId = new Map<string, { endWealth: number | null }>();
+    for (const p of phases) {
+      // se a fase já passou (idade atual maior que fim da fase), deixa null (pois estamos simulando a partir de "age")
+      if (age > p.toAge) {
+        byId.set(p.id, { endWealth: null });
+        continue;
       }
+      const endAgePhase = Math.min(p.toAge, retirement.fromAge); // não precisa ir além da aposentadoria
+      const idx = Math.round((endAgePhase - age) * 12);
+      const safe = Math.max(0, Math.min(fullProjection.length - 1, idx));
+      byId.set(p.id, { endWealth: fullProjection[safe]?.wealth ?? null });
     }
-    return (loA + hiA)/2;
-  }
-  const requiredAccumAnnualToHitTarget = gap > 0 ? solveRequiredMonthlyAccum(targetWealth) : null;
-
-
-  const extraMonthlyNeeded =
-    gap > 0 && monthsToRetire > 0
-      ? gap / Math.max(monthlyAccum > 0 ? (Math.pow(1 + monthlyAccum, monthsToRetire) - 1) / monthlyAccum : monthsToRetire, 1)
-      : 0;
-
-  function yearsOfRunway({ startingWealth, annualSpend, realReturnAnnual }: { startingWealth: number; annualSpend: number; realReturnAnnual: number }) {
-    const r = realReturnAnnual / 100;
-    if (annualSpend <= 0) return Infinity;
-    if (r === 0) return startingWealth / annualSpend;
-    const ratio = 1 - (startingWealth * r) / annualSpend;
-    if (ratio <= 0) return Infinity;
-    return -Math.log(ratio) / Math.log(1 + r);
-  }
-  const runwayY = yearsOfRunway({ startingWealth: wealthAtRetire, annualSpend: monthlySpend * 12, realReturnAnnual: retireRealReturn });
-  const endAge = isFinite(runwayY) ? retireAge + runwayY : Infinity;
-
-  const monthsToGoalAtCurrentPlan = useMemo(() => {
-    if (targetWealth <= 0) return 0;
-    let W = currentWealth;
-    const byMonth = new Map<number, number>();
-    for (const ls of lumpSums) {
-      const m = Math.max(1, Math.floor(ls.month));
-      byMonth.set(m, (byMonth.get(m) || 0) + (Number(ls.amount) || 0));
-    }
-    const r = monthlyAccum;
-    const cap = 1200;
-    for (let t = 0; t <= cap; t++) {
-      if (W >= targetWealth) return t;
-      const oneOff = byMonth.get(t + 1) || 0;
-      W = W * (1 + r) + monthlySaving + oneOff;
-    }
-    return Infinity;
-  }, [targetWealth, currentWealth, monthlySaving, lumpSums, monthlyAccum]);
+    return phases.map((p) => {
+      const endWealth = byId.get(p.id)?.endWealth ?? null;
+      const target = p.targetEndWealth ?? null;
+      const diff = endWealth != null && target != null ? endWealth - target : null;
+      return { ...p, endWealth, target, diff };
+    });
+  }, [phases, fullProjection, age, retirement.fromAge]);
 
   const chartData = useMemo(
     () =>
@@ -460,19 +431,18 @@ export default function App() {
     return list;
   }, [age, monthsTo100]);
 
-  const addLump = () => setLumpSums((arr) => [...arr, { id: (arr[arr.length - 1]?.id || 0) + 1, month: 1, amount: 100_000 }]);
-  const updateLump = (id: number, field: "month" | "amount", value: number) => setLumpSums((arr) => arr.map((ls) => (ls.id === id ? { ...ls, [field]: value } : ls)));
-  const removeLump = (id: number) => setLumpSums((arr) => arr.filter((ls) => ls.id !== id));
+  const monthsToRetire = Math.max(0, Math.round((retirement.fromAge - age) * 12));
+  const retireLine = monthsToRetire > 0 ? monthsToRetire : 0;
 
   return (
-    <div className="min-h-screen w-full p-4 sm:p-8" style={{ ["--brand-dark" as any]: "#021e19", ["--brand-lime" as any]: "#c8e05b", ["--brand-offwhite" as any]: "#f4ece6", ["--brand-gray" as any]: "#a6a797", backgroundColor: "var(--brand-offwhite)" }}>
+    <div className="min-h-screen w-full p-4 sm:p-8" style={{ ...themeVars, backgroundColor: "var(--brand-offwhite)" }}>
       <div className="mx-auto max-w-7xl space-y-6">
         {/* Header */}
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div className="flex items-center gap-4">
             <span className="px-3 py-1 rounded-md bg-[var(--brand-dark)] text-[var(--brand-lime)] font-semibold">Nomos Sports</span>
             <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight" style={{ color: "var(--brand-dark)" }}>
-              Calculadora de Aposentadoria para Atletas
+              Calculadora de Aposentadoria para Atletas — por Fases
             </h1>
           </div>
           <a
@@ -486,11 +456,10 @@ export default function App() {
         </div>
 
         <div className="grid lg:grid-cols-3 gap-6">
-          {/* Inputs (coluna esquerda) */}
+          {/* Inputs */}
           <div>
             <p className="font-semibold mb-3 text-lg">Parâmetros</p>
             <Section className="space-y-4">
-              {/* Campos principais */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <Label>Idade atual</Label>
@@ -498,19 +467,21 @@ export default function App() {
                 </div>
                 <div>
                   <Label>Idade de aposentadoria</Label>
-                  <BaseInput type="number" value={retireAge} onChange={(e) => setRetireAge(Number(e.target.value) || 0)} />
+                  <BaseInput
+                    type="number"
+                    value={retirement.fromAge}
+                    onChange={(e) => setRetirement((r) => ({ ...r, fromAge: Number(e.target.value) || 35 }))}
+                  />
                 </div>
-                <div className="col-span-1">
+
+                <div className="col-span-2">
                   <Label>Patrimônio atual (BRL)</Label>
                   <NumericInputBR value={currentWealth} onChange={setCurrentWealth} placeholder="0" />
                 </div>
-                <div className="col-span-1">
-                  <Label>Poupança mensal (BRL)</Label>
-                  <NumericInputBRSigned value={monthlySaving} onChange={setMonthlySaving} placeholder="0" />
-                </div>
+
                 <div className="col-span-2">
                   <Label>Gasto mensal na aposentadoria (BRL)</Label>
-                  <NumericInputBR value={monthlySpend} onChange={setMonthlySpend} placeholder="0" />
+                  <NumericInputBR value={retirement.monthlySpend} onChange={(v) => setRetirement((r) => ({ ...r, monthlySpend: v }))} placeholder="0" />
                 </div>
               </div>
 
@@ -520,12 +491,93 @@ export default function App() {
                 <span className="text-sm">Mostrar avançado</span>
               </div>
 
+              {/* Editor de fases */}
+              <div className="pt-3 space-y-3 border-t border-[var(--brand-gray)]/40">
+                <p className="font-semibold">Fases da carreira</p>
+
+                <div className="space-y-3">
+                  {phases.map((p) => (
+                    <div key={p.id} className="rounded-xl border border-[var(--brand-gray)]/50 p-3 bg-white">
+                      <div className="flex items-center justify-between gap-3 flex-wrap">
+                        <div>
+                          <div className="font-semibold text-[var(--brand-dark)]">{p.name}</div>
+                          <div className="text-xs text-slate-500">
+                            {p.fromAge} → {p.toAge} anos
+                            {age > p.toAge && <span className="ml-2 text-[11px] px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200">fase já passou</span>}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
+                        <div>
+                          <Label>Poupança mensal na fase (BRL)</Label>
+                          <NumericInputBRSigned value={p.monthlySaving} onChange={(v) => updatePhase(p.id, { monthlySaving: v })} placeholder="0" />
+                        </div>
+
+                        <div>
+                          <Label>Retorno real anual na fase (% a.a.)</Label>
+                          <BaseInput
+                            type="number"
+                            step={0.1}
+                            value={p.realReturnAnnual}
+                            onChange={(e) => updatePhase(p.id, { realReturnAnnual: Number(e.target.value) || 0 })}
+                          />
+                        </div>
+
+                        {showAdvanced && (
+                          <div className="sm:col-span-2">
+                            <Label>Objetivo de patrimônio ao final da fase (BRL)</Label>
+                            <NumericInputBR
+                              value={p.targetEndWealth || 0}
+                              onChange={(v) => updatePhase(p.id, { targetEndWealth: v || undefined })}
+                              placeholder="0"
+                            />
+                            <p className="text-[11px] text-slate-500 mt-1">
+                              Se preencher, aparece “gap vs objetivo” no resumo abaixo.
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {showAdvanced && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                    <div className="font-semibold text-slate-800 mb-1">Resumo (fim de cada fase)</div>
+                    <div className="space-y-1">
+                      {phaseSummaries.map((p) => (
+                        <div key={p.id} className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-slate-700">
+                            {p.name} ({p.fromAge}–{p.toAge})
+                          </span>
+                          <span className="tabular-nums">
+                            {p.endWealth == null ? (
+                              <span className="text-slate-400">—</span>
+                            ) : (
+                              <>
+                                <span className="text-slate-800">{formatCurrency(p.endWealth, "BRL")}</span>
+                                {p.target != null && (
+                                  <span className={`ml-2 ${p.diff != null && p.diff >= 0 ? "text-emerald-700" : "text-amber-800"}`}>
+                                    ({p.diff != null ? (p.diff >= 0 ? "+" : "") + formatCurrency(p.diff, "BRL") : ""} vs meta)
+                                  </span>
+                                )}
+                              </>
+                            )}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {showAdvanced && (
                 <>
-                  {/* Contribuições pontuais */}
+                  {/* Aportes pontuais */}
                   <div className="pt-2 space-y-3 border-t border-[var(--brand-gray)]/40">
                     <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-                      <Label>Contribuições pontuais (valor e mês)</Label>
+                      <Label>Contribuições pontuais (valor e mês a partir de agora)</Label>
                       <Button variant="outline" onClick={addLump}>＋</Button>
                     </div>
                     <div className="space-y-2">
@@ -537,8 +589,8 @@ export default function App() {
                           </div>
                           <div className="col-span-12 sm:col-span-4">
                             <Label><span className="whitespace-nowrap">Mês em que entra</span></Label>
-                            <BaseInput type="number" min={1} max={monthsToRetire} value={ls.month} onChange={(e) => updateLump(ls.id, "month", Number(e.target.value) || 1)} />
-                            <p className="text-xs text-slate-500 mt-1 sm:hidden">1 = próximo mês … até {monthsToRetire}</p>
+                            <BaseInput type="number" min={1} max={monthsTo100} value={ls.month} onChange={(e) => updateLump(ls.id, "month", Number(e.target.value) || 1)} />
+                            <p className="text-xs text-slate-500 mt-1 sm:hidden">1 = próximo mês …</p>
                           </div>
                           <div className="col-span-12 sm:col-span-2 flex justify-start sm:justify-end mt-1 sm:mt-0">
                             <Button variant="outline" onClick={() => removeLump(ls.id)}>－</Button>
@@ -549,149 +601,121 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* SWR & Retornos */}
+                  {/* SWR & Aposentadoria */}
                   <div className="pt-3 space-y-4 border-t border-[var(--brand-gray)]/40">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
-                      <div>
-                        <Label>SWR — Taxa segura de retirada (% a.a.)</Label>
-                        <SwrSlider value={swrPct} onChange={(v)=> setSwrPct(v)} min={2.5} max={8} step={0.1} />
-                      </div>
-                      <div>
-                        <Label>Retorno real na acumulação (% a.a.)</Label>
-                        <BaseInput type="number" step={0.1} value={accumRealReturn} onChange={(e) => setAccumRealReturn(Number(e.target.value) || 0)} />
-                      </div>
-                      {showAdvanced && (
-                        <div className="sm:col-span-2">
-                          <Label>Retorno real na aposentadoria (% a.a.)</Label>
-                          <BaseInput type="number" step={0.1} value={retireRealReturn} onChange={(e) => setRetireRealReturn(Number(e.target.value) || 0)} />
+                    <div>
+                      <Label>SWR — Taxa segura de retirada (% a.a.)</Label>
+                      <SwrSlider value={retirement.swrPct} onChange={(v) => setRetirement((r) => ({ ...r, swrPct: v }))} min={2.5} max={8} step={0.1} />
+                    </div>
+
+                    <div>
+                      <Label>Retorno real na aposentadoria (% a.a.)</Label>
+                      <BaseInput
+                        type="number"
+                        step={0.1}
+                        value={retirement.realReturnAnnual}
+                        onChange={(e) => setRetirement((r) => ({ ...r, realReturnAnnual: Number(e.target.value) || 0 }))}
+                      />
+                      {Math.abs(retirement.swrPct - retirement.realReturnAnnual) > 0.01 && (
+                        <div className="mt-2 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 px-3 py-2 text-xs">
+                          <span className="font-semibold">Atenção:</span> se o retorno real na aposentadoria for menor que o SWR, a perpetuidade pode não acontecer.
                         </div>
                       )}
                     </div>
-                    {showAdvanced && Math.abs(swrPct - retireRealReturn) > 0.01 && (
-                      <div className="rounded-xl border border-amber-300 bg-amber-50 text-amber-900 px-3 py-2 text-xs">
-                        <span className="font-semibold">Atenção:</span> usar SWR diferente do retorno na aposentadoria não garante perpetuidade quando o retorno for menor que o SWR.
-                      </div>
-                    )}
                   </div>
                 </>
               )}
             </Section>
           </div>
 
-          {/* Outputs (coluna direita) */}
+          {/* Outputs */}
           <div className="lg:col-span-2 space-y-6">
             {/* HERO */}
-<Section>
-  <div className="grid md:grid-cols-5 gap-6 items-center">
-    <div className="md:col-span-3">
-      <div className="text-xs text-slate-500">Número mágico (SWR)</div>
-      <div className="mt-1 text-4xl md:text-5xl font-extrabold tracking-tight text-[var(--brand-dark)]">
-        {formatCurrency(targetWealth, "BRL")}
-      </div>
+            <Section>
+              <div className="grid md:grid-cols-5 gap-6 items-center">
+                <div className="md:col-span-3">
+                  <div className="text-xs text-slate-500">Número mágico (SWR)</div>
+                  <div className="mt-1 text-4xl md:text-5xl font-extrabold tracking-tight text-[var(--brand-dark)]">
+                    {formatCurrency(targetWealth, "BRL")}
+                  </div>
 
-      <div className="text-slate-600 text-sm">
-        <div className="text-slate-500 text-xs mt-1">
-          SWR necessário com seus inputs: {impliedSWRPct != null ? <strong>{formatNumber(impliedSWRPct, 2)}% a.a.</strong> : "—"}
-          {impliedSWRPct && Math.abs(impliedSWRPct - swrPct) >= 0.05 && (
-            <span className="ml-2 opacity-80">
-              ({impliedSWRPct > swrPct ? "acima do que você setou" : "abaixo do que você setou"})
-            </span>
-          )}
-        </div>
-      </div>
-    </div>
+                  <div className="text-slate-600 text-sm">
+                    <div className="text-slate-500 text-xs mt-1">
+                      SWR necessário com seus inputs: {impliedSWRPct != null ? <strong>{formatNumber(impliedSWRPct, 2)}% a.a.</strong> : "—"}
+                      {impliedSWRPct && Math.abs(impliedSWRPct - retirement.swrPct) >= 0.05 && (
+                        <span className="ml-2 opacity-80">
+                          ({impliedSWRPct > retirement.swrPct ? "acima do que você setou" : "abaixo do que você setou"})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
 
-    <div className="md:col-span-2">
-      <div className="text-xs text-slate-500">Progresso rumo ao número mágico</div>
-      <div className="mt-1 text-3xl font-bold tabular-nums">
-        {new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 0 }).format(progressPct)}%
-      </div>
+                <div className="md:col-span-2">
+                  <div className="text-xs text-slate-500">Progresso rumo ao número mágico</div>
+                  <div className="mt-1 text-3xl font-bold tabular-nums">
+                    {new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 0 }).format(progressPct)}%
+                  </div>
 
-      <div className="mt-2">
-        <div
-          className="h-3 w-full rounded-full bg-slate-200"
-          role="progressbar"
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.max(0, Math.min(100, progressPct))}
-        >
-          <div
-            className="h-full bg-[var(--brand-lime)] rounded-full"
-            style={{ width: `${Math.max(0, Math.min(100, progressPct))}%` }}
-          />
-        </div>
-      </div>
+                  <div className="mt-2">
+                    <div className="h-3 w-full rounded-full bg-slate-200" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.max(0, Math.min(100, progressPct))}>
+                      <div className="h-full bg-[var(--brand-lime)] rounded-full" style={{ width: `${Math.max(0, Math.min(100, progressPct))}%` }} />
+                    </div>
+                  </div>
 
-      <div
-        className={`mt-2 inline-flex items-center rounded-lg border px-3 py-2 text-xs ${
-          gap > 0 ? "bg-amber-50 border-amber-200 text-amber-800" : "bg-emerald-50 border-emerald-200 text-emerald-800"
-        }`}
-      >
-        {impliedSWRPct && gap > 0 && (
-          <span className="ml-2 text-[11px] opacity-80">
-            • SWR necessário hoje: {formatNumber(impliedSWRPct, 2)}% a.a.
-          </span>
-        )}
-        {gap > 0 && requiredAccumAnnualToHitTarget !== null && (
-          <span className="ml-2 text-[11px] opacity-80">
-            • precisa render {formatNumber((requiredAccumAnnualToHitTarget || 0) * 100, 2)}% a.a. na acumulação
-          </span>
-        )}
-      </div>
-    </div>
-  </div>
-</Section>
+                  <div
+                    className={`mt-2 inline-flex items-center rounded-lg border px-3 py-2 text-xs ${
+                      gap > 0 ? "bg-amber-50 border-amber-200 text-amber-800" : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                    }`}
+                  >
+                    {gap > 0 ? (
+                      <span>Faltam {formatCurrency(gap, "BRL")} para o número mágico.</span>
+                    ) : (
+                      <span>Meta atingida com as premissas atuais.</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </Section>
 
             {/* Cards secundários */}
             <Section>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                {/* Patrimônio ao aposentar */}
                 <div className="rounded-xl border p-4 min-h-[148px]">
                   <div className="text-xs text-slate-500">Patrimônio ao aposentar</div>
                   <div className="text-2xl font-semibold">{formatCurrency(wealthAtRetire, "BRL")}</div>
-                  <div className="text-xs text-slate-600">Horizonte: {Math.round(monthsToRetire / 12)} anos</div>
+                  <div className="text-xs text-slate-600">Aposentadoria: {retirement.fromAge} anos</div>
                   <div className="text-xs text-slate-600 mt-1">
-                    Pode gastar sem consumir o patrimônio: {formatCurrency(sustainableMonthlySWR, "BRL")}/mês (com {formatNumber(retireRealReturn, 1)}% real a.a.)
+                    Pode gastar sem consumir o patrimônio: {formatCurrency(sustainableMonthlySWR, "BRL")}/mês (com {formatNumber(retirement.realReturnAnnual, 1)}% real a.a.)
                   </div>
                 </div>
 
-                {/* Cobertura / Perpetuidade */}
                 <div className={`rounded-xl border p-4 min-h-[148px] ${hasPerpetuity ? "bg-emerald-50 border-emerald-200" : "bg-amber-50 border-amber-200"}`}>
                   <div className="text-xs text-slate-600">{hasPerpetuity ? "Perpetuidade" : "Cobertura estimada"}</div>
                   <div className="mt-1">
                     <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--brand-lime)]/10 text-[var(--brand-dark)] border border-[var(--brand-lime)]/40">
-                      com gasto de {formatCurrency(monthlySpend, "BRL")}/mês
+                      com gasto de {formatCurrency(retirement.monthlySpend, "BRL")}/mês
                     </span>
                   </div>
                   <div className="text-2xl font-semibold">{hasPerpetuity ? "Atingível" : `${formatNumber(runwayY, 1)} anos`}</div>
-                  <div className="text-xs text-slate-700">{hasPerpetuity ? <>Com {formatNumber(retireRealReturn, 1)}% real a.a.</> : <>até ~{formatNumber(endAge, 1)} anos de idade</>}</div>
+                  <div className="text-xs text-slate-700">{hasPerpetuity ? <>Com {formatNumber(retirement.realReturnAnnual, 1)}% real a.a.</> : <>até ~{formatNumber(endAge, 1)} anos de idade</>}</div>
                 </div>
 
-                {/* Plano de ação */}
                 <div className="rounded-xl border p-4 min-h-[148px]">
-                  <div className="text-xs text-slate-500">Plano de ação</div>
-                  {gap > 0 ? (
-                    <>
-                      <div className="text-sm text-slate-700">Poupança extra necessária</div>
-                      <div className="text-2xl font-semibold">{formatCurrency(extraMonthlyNeeded, "BRL")}/mês</div>
-                      {isFinite(monthsToGoalAtCurrentPlan) && monthsToGoalAtCurrentPlan !== 0 && (
-                        <div className="text-xs text-slate-600 mt-1">
-                          Contudo, mantendo a poupança atual{lumpSums.length ? " e os aportes" : ""}, meta em ~
-                          {monthsToGoalAtCurrentPlan > 24 ? `${formatNumber(monthsToGoalAtCurrentPlan / 12, 1)} anos` : `${formatNumber(monthsToGoalAtCurrentPlan, 0)} meses`}{" "}
-                          (idade ~{formatNumber(age + monthsToGoalAtCurrentPlan / 12, 1)} anos)
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <div className="text-sm text-emerald-700">Meta atingida com as premissas atuais.</div>
-                  )}
+                  <div className="text-xs text-slate-500">Diagnóstico rápido</div>
+                  <div className="text-sm text-slate-700">
+                    {gap > 0 ? "Você precisa aumentar poupança, retorno (por fase), ou aportar valores pontuais." : "Seu cenário já bate o número mágico."}
+                  </div>
+                  <div className="text-xs text-slate-600 mt-2">
+                    Ajuste por fase para testar “carreira boa”, “carreira média”, “queda de renda”, “último contrato grande” etc.
+                  </div>
                 </div>
               </div>
             </Section>
 
             {/* Gráfico */}
             <Section>
-              <p className="font-semibold mb-2">Acumulação até a aposentadoria (valores reais)</p>
+              <p className="font-semibold mb-2">Projeção (valores reais)</p>
               <div className="h-[320px]">
                 <ResponsiveContainer width="100%" height={320}>
                   <AreaChart data={chartData} margin={{ top: 44, right: 20, bottom: 0, left: 0 }}>
@@ -706,13 +730,13 @@ export default function App() {
                       }}
                     />
                     <YAxis tickFormatter={(v) => new Intl.NumberFormat("pt-BR", { notation: "compact", maximumFractionDigits: 1 }).format(v)} />
-                    {monthsToRetire > 0 && <ReferenceArea x1={monthsToRetire} x2={monthsTo100} fill="var(--brand-dark)" fillOpacity={0.05} />}
+                    {monthsToRetire > 0 && <ReferenceArea x1={retireLine} x2={monthsTo100} fill="var(--brand-dark)" fillOpacity={0.05} />}
                     {monthsToRetire > 0 && (
                       <ReferenceLine
-                        x={monthsToRetire}
+                        x={retireLine}
                         stroke="var(--brand-dark)"
                         strokeDasharray="4 4"
-                        label={{ value: `Aposentadoria (${retireAge} anos)`, position: "top", fill: "var(--brand-dark)", fontSize: 12, offset: 14 }}
+                        label={{ value: `Aposentadoria (${retirement.fromAge} anos)`, position: "top", fill: "var(--brand-dark)", fontSize: 12, offset: 14 }}
                       />
                     )}
                     <Legend />
@@ -721,17 +745,25 @@ export default function App() {
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
+
+              {/* Marcadores de fase */}
+              <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                {phases.map((p) => (
+                  <div key={p.id} className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                    <div className="font-semibold text-slate-800">{p.name}</div>
+                    <div className="text-slate-600">{p.fromAge}–{p.toAge} anos · poupa {formatCurrency(p.monthlySaving, "BRL")}/mês · {formatNumber(p.realReturnAnnual, 1)}% real a.a.</div>
+                  </div>
+                ))}
+              </div>
             </Section>
 
-            {/* Como usar */}
             <Section>
               <p className="font-semibold mb-2">Como usar (rápido)</p>
               <ol className="list-decimal pl-5 space-y-1 text-sm text-slate-700">
-                <li>Preencha idade atual, idade de aposentadoria, patrimônio, poupança mensal (aceita negativo) e gasto mensal — em valores reais.</li>
-                <li>Ajuste a <strong>SWR</strong> (3,5% é referência histórica; &gt; 5% é agressivo).</li>
-                <li>Adicione contribuições pontuais se houver (valor + mês).</li>
-                <li>Em <em>Mostrar avançado</em>, ajuste o retorno real na aposentadoria para ver cobertura e idade limite.</li>
-                <li>Veja o número mágico, patrimônio ao aposentar e, se faltar, a poupança extra e o tempo estimado para alcançar a meta.</li>
+                <li>Preencha idade atual, patrimônio atual e o gasto mensal na aposentadoria (valores reais).</li>
+                <li>Edite as fases: poupança mensal e retorno real em cada etapa da carreira.</li>
+                <li>No avançado, ajuste SWR, retorno na aposentadoria e adicione aportes pontuais (mês a partir de agora).</li>
+                <li>Veja o número mágico, o patrimônio aos {retirement.fromAge} anos e a cobertura na aposentadoria.</li>
               </ol>
               <p className="text-xs text-slate-500 mt-2">MVP educativo; não é aconselhamento financeiro.</p>
             </Section>
